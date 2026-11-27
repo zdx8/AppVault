@@ -34,6 +34,8 @@ public struct AppInspectionResult: Equatable, Sendable {
     public let appSizeBytes: Int64
     public let isSystemProtected: Bool
     public let isSandboxed: Bool
+    public let hasAppGroups: Bool
+    public let supportsNativeDataDirFlag: Bool
     public let candidates: [DiscoveredDataCandidate]
 
     public var isEligibleForMove: Bool {
@@ -42,6 +44,11 @@ public struct AppInspectionResult: Equatable, Sendable {
 
     public var isEligibleForClone: Bool {
         !isSystemProtected
+    }
+
+    /// macOS 沙盒或 App Group 容器由内核按原签名固定映射到 ~/Library/Containers 或 Group Containers，会忽略 HOME 环境变量。
+    public var hasSystemLockedContainer: Bool {
+        (isSandboxed || hasAppGroups) && !supportsNativeDataDirFlag
     }
 }
 
@@ -114,7 +121,8 @@ public final class AppIngestService {
         }
         let version = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
         let isSystem = normalizedURL.path.hasPrefix("/System/")
-        let isSandboxed = detectAppSandbox(at: normalizedURL)
+        let entitlements = detectEntitlementFlags(at: normalizedURL)
+        let nativeFlag = Self.supportsNativeDataDirIsolation(bundleId: bundleId, appURL: normalizedURL)
         let appSize = SparseBundleEngine.directorySize(at: normalizedURL)
         let candidates = discoverLibraryData(displayName: displayName, bundleId: bundleId)
 
@@ -125,25 +133,55 @@ public final class AppIngestService {
             version: version,
             appSizeBytes: appSize,
             isSystemProtected: isSystem,
-            isSandboxed: isSandboxed,
+            isSandboxed: entitlements.isSandboxed,
+            hasAppGroups: entitlements.hasAppGroups,
+            supportsNativeDataDirFlag: nativeFlag,
             candidates: candidates
         )
     }
 
-    /// 通过 codesign 检测 com.apple.security.app-sandbox 权限标记。
-    public func detectAppSandbox(at appURL: URL) -> Bool {
+    /// 判断应用是否支持原生命令行数据目录隔离（Telegram Desktop -workdir 或 Electron/Chromium --user-data-dir）。
+    public static func supportsNativeDataDirIsolation(bundleId: String, appURL: URL) -> Bool {
+        let lower = bundleId.lowercased()
+        if lower == "org.telegram.desktop" || lower == "com.tdesktop.telegram" {
+            return true
+        }
+        let chromiumBundlePrefixes = [
+            "com.google.chrome",
+            "com.microsoft.edgemac",
+            "com.brave.browser",
+            "com.vivaldi.vivaldi",
+            "com.operasoftware.opera"
+        ]
+        if chromiumBundlePrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return true
+        }
+        let frameworks = appURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        let fm = FileManager.default
+        return fm.fileExists(atPath: frameworks.appendingPathComponent("Electron Framework.framework").path)
+            || fm.fileExists(atPath: frameworks.appendingPathComponent("Chromium Embedded Framework.framework").path)
+    }
+
+    /// 通过 codesign 检测 com.apple.security.app-sandbox 与 com.apple.security.application-groups 权限标记。
+    public func detectEntitlementFlags(at appURL: URL) -> (isSandboxed: Bool, hasAppGroups: Bool) {
         guard let result = try? engine.runProcess(
             "/usr/bin/codesign",
             arguments: ["-d", "--entitlements", ":-", appURL.path]
         ) else {
-            return false
+            return (false, false)
         }
         let combined = result.stdout + "\n" + result.stderr
+        var sandboxed = false
         if let range = combined.range(of: "com.apple.security.app-sandbox") {
             let tail = combined[range.upperBound...].prefix(60)
-            return tail.contains("<true/>")
+            sandboxed = tail.contains("<true/>")
         }
-        return false
+        let hasGroups = combined.contains("com.apple.security.application-groups")
+        return (sandboxed, hasGroups)
+    }
+
+    public func detectAppSandbox(at appURL: URL) -> Bool {
+        detectEntitlementFlags(at: appURL).isSandboxed
     }
 
     /// 扫描 ~/Library 下与目标应用匹配的 Application Support / Preferences / Caches 目录。

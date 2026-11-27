@@ -55,17 +55,45 @@ struct IngestConfirmSheetView: View {
                         .labelsHidden()
 
                         if vm.ingestMode == .clone {
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 8) {
                                 Text("分身显示名称")
                                     .font(.system(size: 12, weight: .medium))
-                                TextField("例如：微信 (分身)", text: $vm.cloneCustomName)
+                                TextField("例如：Telegram (分身)", text: $vm.cloneCustomName)
                                     .textFieldStyle(.roundedBorder)
-                                Text(inspection.isSandboxed
-                                     ? "检测到原应用带 App Sandbox 标记：创建分身时将剥离分身的沙盒签名并赋予独立 Bundle ID 与卷内隔离 HOME，原 \(inspection.displayName) 保留在原位不受影响，支持双开。"
-                                     : "原应用保留在 \(inspection.appURL.path) 不受影响；分身将获得独立 Bundle ID 与加密卷内专属 HOME 目录，支持与原应用双开，退出即自动重锁。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(ShadcnTokens.mutedForeground)
-                                    .fixedSize(horizontal: false, vertical: true)
+
+                                let lowerBid = inspection.bundleId.lowercased()
+                                if lowerBid == "org.telegram.desktop" || lowerBid == "com.tdesktop.telegram" {
+                                    Text("支持独立账号隔离：启动该分身时将自动注入 -many -workdir，把完整 tdata 会话数据保存在加密卷内，与宿主机 Telegram 完全互不干扰。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ShadcnTokens.emeraldFg)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(ShadcnTokens.emeraldBg, in: RoundedRectangle(cornerRadius: ShadcnTokens.radiusSM))
+                                        .overlay(RoundedRectangle(cornerRadius: ShadcnTokens.radiusSM).stroke(ShadcnTokens.emeraldBorder, lineWidth: 1))
+                                } else if inspection.hasSystemLockedContainer {
+                                    Text(lowerBid == "ru.keepcoder.telegram"
+                                         ? "账号共享提醒：当前为 macOS 原生 Swift 版 Telegram（ru.keepcoder.Telegram），其会话由系统内核强制绑定 ~/Library/Group Containers，会忽略 HOME 隔离，因此分身会与原应用登录同一个账号。若需独立小号且数据全进加密卷，请改用官网下载的 Telegram Desktop（org.telegram.desktop）。"
+                                         : "账号共享提醒：检测到该应用使用 macOS App Sandbox 或 App Group 容器，系统会强制读取 ~/Library/Containers 或 Group Containers 并忽略 HOME 环境变量。保留原版签名可正常双开启动，但账号数据可能与宿主机原应用共享。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ShadcnTokens.amberFg)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(ShadcnTokens.amberBg, in: RoundedRectangle(cornerRadius: ShadcnTokens.radiusSM))
+                                        .overlay(RoundedRectangle(cornerRadius: ShadcnTokens.radiusSM).stroke(ShadcnTokens.amberBorder, lineWidth: 1))
+                                } else if inspection.supportsNativeDataDirFlag {
+                                    Text("支持独立配置隔离：检测到 Electron / Chromium 内核，启动分身时将自动注入 --user-data-dir 指向加密卷内目录，与宿主机账号和缓存完全隔离。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ShadcnTokens.emeraldFg)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(ShadcnTokens.emeraldBg, in: RoundedRectangle(cornerRadius: ShadcnTokens.radiusSM))
+                                        .overlay(RoundedRectangle(cornerRadius: ShadcnTokens.radiusSM).stroke(ShadcnTokens.emeraldBorder, lineWidth: 1))
+                                } else {
+                                    Text("原应用保留在 \(inspection.appURL.path) 不受影响；分身保留原版签名并在加密卷内分配独立 HOME / XDG 目录，退出即自动重锁。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(ShadcnTokens.mutedForeground)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         } else if inspection.isSandboxed {
                             Text("该应用包含 com.apple.security.app-sandbox，不支持直接跨卷软链移入隐藏；请切换到右侧「创建分身（保留原应用）」。")

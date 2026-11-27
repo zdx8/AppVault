@@ -435,6 +435,18 @@ final class AppVaultViewModel {
                         "XDG_DATA_HOME": cloneHomeURL.appendingPathComponent(".local/share").path,
                         "XDG_CACHE_HOME": cloneHomeURL.appendingPathComponent("Library/Caches").path
                     ]
+
+                    // 针对支持原生数据目录参数的应用自动注入隔离启动参数，实现真正的独立账号登录
+                    let lowerBid = app.bundleId.lowercased()
+                    if lowerBid == "org.telegram.desktop" || lowerBid == "com.tdesktop.telegram" {
+                        let workdir = cloneHomeURL.appendingPathComponent("tdata", isDirectory: true)
+                        try FileManager.default.createDirectory(at: workdir, withIntermediateDirectories: true)
+                        config.arguments = ["-many", "-workdir", workdir.path]
+                    } else if AppIngestService.supportsNativeDataDirIsolation(bundleId: app.bundleId, appURL: appURL) {
+                        let userDataDir = cloneHomeURL.appendingPathComponent("UserData", isDirectory: true)
+                        try FileManager.default.createDirectory(at: userDataDir, withIntermediateDirectories: true)
+                        config.arguments = ["--user-data-dir=\(userDataDir.path)"]
+                    }
                 }
             } else {
                 try symlinkBridge.activateMappings(app.dataMappings, mountPoint: mountPoint)
