@@ -7,6 +7,8 @@ final class AppVaultDelegate: NSObject, NSApplicationDelegate {
     var hideDockWhenWindowClosed: Bool = true
     var onReopenManager: (() -> Void)?
     weak var viewModel: AppVaultViewModel?
+    weak var managerWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
     private var isTerminatingWithLock = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -19,10 +21,7 @@ final class AppVaultDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showDockIcon()
-        if !flag {
-            onReopenManager?()
-        }
+        showManagerWindow()
         return true
     }
 
@@ -58,19 +57,72 @@ final class AppVaultDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    /// 绑定主窗口并监听关闭/最小化事件：点击红叉或黄色最小化按钮均自动收起到菜单栏，不退出应用也不锁定容器。
+    func attachManagerWindow(_ window: NSWindow) {
+        guard managerWindow !== window else { return }
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+        managerWindow = window
+
+        let closeObs = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                Task { @MainActor in
+                    self?.hideDockToMenuBar()
+                }
+            }
+        }
+
+        let miniObs = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMiniaturizeNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.minimizeToMenuBar()
+            }
+        }
+
+        windowObservers = [closeObs, miniObs]
+    }
+
+    /// 立即收起主窗口到顶部菜单栏（隐藏 Dock 图标，保持已解锁状态与受管应用继续运行）。
+    func minimizeToMenuBar() {
+        if let win = managerWindow {
+            win.orderOut(nil)
+        }
+        hideDockToMenuBar()
+    }
+
+    func showManagerWindow() {
+        NSApp.setActivationPolicy(.regular)
+        if let win = managerWindow {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            onReopenManager?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func showDockIcon() {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func hideDockIconIfNoVisibleWindow() {
+    private func hideDockToMenuBar() {
         guard hideDockWhenWindowClosed else { return }
-        let hasMainWindow = NSApp.windows.contains { win in
-            win.isVisible && win.canBecomeMain && win.className != "NSStatusBarWindow"
+        if let win = managerWindow, win.isVisible, !win.isMiniaturized {
+            return
         }
-        if !hasMainWindow {
-            NSApp.setActivationPolicy(.accessory)
-        }
+        NSApp.setActivationPolicy(.accessory)
     }
 }
 
@@ -82,20 +134,23 @@ struct AppVaultApp: App {
 
     var body: some Scene {
         Window("AppVault", id: "manager") {
-            VaultManagerView(vm: vm)
-                .onAppear {
-                    appDelegate.viewModel = vm
-                    appDelegate.hideDockWhenWindowClosed = vm.hostConfig?.hideDockWhenWindowClosed ?? true
-                    appDelegate.onReopenManager = {
-                        openWindow(id: "manager")
-                    }
-                    appDelegate.showDockIcon()
+            VaultManagerView(
+                vm: vm,
+                onWindowAttached: { window in
+                    appDelegate.attachManagerWindow(window)
+                },
+                onMinimizeToMenuBar: {
+                    appDelegate.minimizeToMenuBar()
                 }
-                .onDisappear {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        appDelegate.hideDockIconIfNoVisibleWindow()
-                    }
+            )
+            .onAppear {
+                appDelegate.viewModel = vm
+                appDelegate.hideDockWhenWindowClosed = vm.hostConfig?.hideDockWhenWindowClosed ?? true
+                appDelegate.onReopenManager = {
+                    openWindow(id: "manager")
                 }
+                appDelegate.showDockIcon()
+            }
         }
         .defaultSize(width: 920, height: 600)
         .windowResizability(.contentMinSize)
@@ -113,8 +168,9 @@ struct AppVaultApp: App {
 
     private func openManagerWindow() {
         appDelegate.viewModel = vm
-        appDelegate.showDockIcon()
-        openWindow(id: "manager")
-        NSApp.activate(ignoringOtherApps: true)
+        appDelegate.onReopenManager = {
+            openWindow(id: "manager")
+        }
+        appDelegate.showManagerWindow()
     }
 }

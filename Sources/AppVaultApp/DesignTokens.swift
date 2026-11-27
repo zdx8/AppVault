@@ -22,9 +22,10 @@ enum AppThemeMode: String, CaseIterable {
     }
 }
 
-/// 同步窗口顶栏透明背景色与主题外观，确保 macOS 顶栏与主界面同色。
+/// 同步窗口顶栏透明背景色与主题外观，并将底层 NSWindow 注册到 AppDelegate 以支持最小化/关闭到菜单栏。
 struct WindowTitlebarStyler: NSViewRepresentable {
     let themeMode: AppThemeMode
+    var onWindowAttached: ((NSWindow) -> Void)? = nil
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
@@ -48,6 +49,7 @@ struct WindowTitlebarStyler: NSViewRepresentable {
         window.titlebarAppearsTransparent = true
         window.isOpaque = true
         window.backgroundColor = ShadcnTokens.nsBackground(for: themeMode)
+        onWindowAttached?(window)
     }
 }
 

@@ -5,6 +5,8 @@ import VaultCore
 
 struct VaultManagerView: View {
     @Bindable var vm: AppVaultViewModel
+    var onWindowAttached: ((NSWindow) -> Void)? = nil
+    var onMinimizeToMenuBar: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -14,7 +16,7 @@ struct VaultManagerView: View {
         }
         .frame(minWidth: 880, minHeight: 580)
         .background(ShadcnTokens.background)
-        .background(WindowTitlebarStyler(themeMode: vm.themeMode))
+        .background(WindowTitlebarStyler(themeMode: vm.themeMode, onWindowAttached: onWindowAttached))
         .preferredColorScheme(vm.themeMode.colorScheme)
         .sheet(isPresented: $vm.showSetupSheet) {
             SetupVaultSheetView(vm: vm)
@@ -174,6 +176,19 @@ struct VaultManagerView: View {
                     Spacer()
                     if vm.isWorking {
                         ProgressView().controlSize(.small)
+                    }
+                    if let onMinimizeToMenuBar {
+                        Button {
+                            onMinimizeToMenuBar()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "menubar.arrow.up.rectangle")
+                                    .font(.system(size: 11.5))
+                                Text("收起到菜单栏")
+                            }
+                        }
+                        .buttonStyle(ShadcnButtonStyle(variant: .outline, compact: true))
+                        .help("隐藏主窗口与 Dock 图标到顶部菜单栏，不锁定容器")
                     }
                     Button {
                         vm.toggleTheme()
