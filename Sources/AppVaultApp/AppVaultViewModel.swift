@@ -429,23 +429,38 @@ final class AppVaultViewModel {
                 if let homeRel = app.cloneHomeRelativePath {
                     let cloneHomeURL = mountPoint.appendingPathComponent(homeRel, isDirectory: true)
                     try FileManager.default.createDirectory(at: cloneHomeURL, withIntermediateDirectories: true)
-                    config.environment = [
-                        "HOME": cloneHomeURL.path,
-                        "XDG_CONFIG_HOME": cloneHomeURL.appendingPathComponent(".config").path,
-                        "XDG_DATA_HOME": cloneHomeURL.appendingPathComponent(".local/share").path,
-                        "XDG_CACHE_HOME": cloneHomeURL.appendingPathComponent("Library/Caches").path
-                    ]
 
-                    // 针对支持原生数据目录参数的应用自动注入隔离启动参数，实现真正的独立账号登录
                     let lowerBid = app.bundleId.lowercased()
-                    if lowerBid == "org.telegram.desktop" || lowerBid == "com.tdesktop.telegram" {
+                    let isTelegramDesktop = (lowerBid == "org.telegram.desktop" || lowerBid == "com.tdesktop.telegram")
+                    let supportsNativeFlag = AppIngestService.supportsNativeDataDirIsolation(bundleId: app.bundleId, appURL: appURL)
+                    let entitlements = ingestService.detectEntitlementFlags(at: appURL)
+                    let hasSystemLockedContainer = (entitlements.isSandboxed || entitlements.hasAppGroups) && !supportsNativeFlag
+
+                    if isTelegramDesktop {
+                        // Telegram Desktop 原生支持 -many -workdir，无需覆盖 HOME，避免触发 macOS 钥匙串找不到弹窗
                         let workdir = cloneHomeURL.appendingPathComponent("tdata", isDirectory: true)
                         try FileManager.default.createDirectory(at: workdir, withIntermediateDirectories: true)
                         config.arguments = ["-many", "-workdir", workdir.path]
-                    } else if AppIngestService.supportsNativeDataDirIsolation(bundleId: app.bundleId, appURL: appURL) {
+                    } else if supportsNativeFlag {
+                        // Electron / Chromium 原生支持 --user-data-dir，无需覆盖 HOME，避免 Keychain Safe Storage 报错
                         let userDataDir = cloneHomeURL.appendingPathComponent("UserData", isDirectory: true)
                         try FileManager.default.createDirectory(at: userDataDir, withIntermediateDirectories: true)
                         config.arguments = ["--user-data-dir=\(userDataDir.path)"]
+                    } else if !hasSystemLockedContainer {
+                        // 普通非沙盒应用：隔离 HOME 与 XDG，同时软链系统 Keychains 避免弹出「找不到钥匙串」
+                        let realKeychains = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains")
+                        let cloneKeychains = cloneHomeURL.appendingPathComponent("Library/Keychains")
+                        if FileManager.default.fileExists(atPath: realKeychains.path),
+                           !FileManager.default.fileExists(atPath: cloneKeychains.path) {
+                            try? FileManager.default.createDirectory(at: cloneKeychains.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try? FileManager.default.createSymbolicLink(at: cloneKeychains, withDestinationURL: realKeychains)
+                        }
+                        config.environment = [
+                            "HOME": cloneHomeURL.path,
+                            "XDG_CONFIG_HOME": cloneHomeURL.appendingPathComponent(".config").path,
+                            "XDG_DATA_HOME": cloneHomeURL.appendingPathComponent(".local/share").path,
+                            "XDG_CACHE_HOME": cloneHomeURL.appendingPathComponent("Library/Caches").path
+                        ]
                     }
                 }
             } else {
