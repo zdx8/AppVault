@@ -353,14 +353,16 @@ final class AppVaultViewModel {
             return
         }
 
-        // 1. 撤除所有已映射的软链
-        for app in manifest.apps {
+        // 1. 撤除所有已映射的软链，并注销卷内 .app 的 LaunchServices（URL Scheme / 打开方式）记录
+        let appsToUnregister = manifest.apps
+        for app in appsToUnregister {
             symlinkBridge.deactivateMappings(app.dataMappings, mountPoint: mountPoint)
         }
 
         // 2. 卸载加密卷（成功后再停看门狗；失败则恢复巡检，FIX-02）
         do {
-            try await Task.detached(priority: .userInitiated) { [engine] in
+            try await Task.detached(priority: .userInitiated) { [engine, ingestService] in
+                ingestService.unregisterVaultAppsFromLaunchServices(appsToUnregister, mountPoint: mountPoint)
                 try engine.unmountVault(mountPoint: mountPoint, force: force)
             }.value
 

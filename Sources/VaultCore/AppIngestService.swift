@@ -541,6 +541,14 @@ public final class AppIngestService {
         try validateAppBundlePathForAdminOp(url)
     }
 
+    /// 锁定时从 LaunchServices 注销卷内挂载路径的 .app，避免锁定后浏览器 URL Scheme（如 tg://）或「打开方式」仍残留卷内应用记录。
+    public func unregisterVaultAppsFromLaunchServices(_ apps: [VaultAppRecord], mountPoint: URL) {
+        for app in apps {
+            let vaultAppURL = mountPoint.appendingPathComponent(app.vaultAppRelativePath)
+            unregisterFromLaunchServices(path: vaultAppURL.path)
+        }
+    }
+
     private func unregisterFromLaunchServices(path: String) {
         _ = try? engine.runProcess(lsregisterPath, arguments: ["-u", path])
     }
