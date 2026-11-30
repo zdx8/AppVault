@@ -76,6 +76,18 @@ final class AppVaultViewModel {
     private var unlockBlockedUntil: Date? = nil
     private var integrityTimer: Timer? = nil
     private var isLockingInProgress: Bool = false
+    /// FIX-13：后台任务用计数器而非 Bool，避免嵌套任务（如初始化后自动解锁）互相把状态清成 false。
+    private var workingTaskCount: Int = 0
+
+    private func beginWork() {
+        workingTaskCount += 1
+        if !isWorking { isWorking = true }
+    }
+
+    private func endWork() {
+        workingTaskCount = max(0, workingTaskCount - 1)
+        if workingTaskCount == 0 { isWorking = false }
+    }
 
     // Sheet Form States (避免依赖 SwiftUIMacros @State 插件)
     var sheetLocalError: String?
@@ -172,9 +184,9 @@ final class AppVaultViewModel {
             errorMessage = "请设置主密码。"
             return
         }
-        isWorking = true
+        beginWork()
         errorMessage = nil
-        defer { isWorking = false }
+        defer { endWork() }
 
         let vaultId = UUID().uuidString.lowercased()
         let imageURL = store.defaultContainerURL(vaultId: vaultId)
@@ -262,18 +274,17 @@ final class AppVaultViewModel {
     func unlockWithTouchID() async {
         guard let cfg = hostConfig else { return }
         guard checkSecurityBeforeUnlock() else { return }
-        isWorking = true
+        beginWork()
         errorMessage = nil
+        defer { endWork() }
         do {
             let password = try await authService.retrievePassphraseWithTouchID(forVaultId: cfg.vaultId)
             await unlockWithPassphrase(password, methodLabel: "Touch ID")
         } catch KeychainAuthError.itemNotFound {
-            isWorking = false
             showUnlockSheet = false
             showEnableTouchIDSheet = true
             errorMessage = "钥匙串尚未保存该容器密码，请先输入一次主密码完成 Touch ID 绑定。"
         } catch {
-            isWorking = false
             errorMessage = error.localizedDescription
         }
     }
@@ -281,9 +292,9 @@ final class AppVaultViewModel {
     func unlockWithPassphrase(_ passphrase: String, methodLabel: String = "主密码") async {
         guard var cfg = hostConfig else { return }
         guard checkSecurityBeforeUnlock() else { return }
-        isWorking = true
+        beginWork()
         errorMessage = nil
-        defer { isWorking = false }
+        defer { endWork() }
 
         let imageURL = URL(fileURLWithPath: cfg.containerPath)
         let mountPoint = engine.makePrivateMountPoint()
@@ -322,6 +333,10 @@ final class AppVaultViewModel {
     func lockVault(reason: String = "手动锁定", force: Bool = false) async {
         guard isUnlocked, !isLockingInProgress, let mountPoint = currentMountPoint, var cfg = hostConfig else { return }
 
+        // FIX-12：guard 通过后立即占位，避免强制锁定等待窗口内被看门狗（每 10s）重入造成双重卸载。
+        isLockingInProgress = true
+        defer { isLockingInProgress = false }
+
         // FIX-06：后台 ingest/clone/restore 进行中时，非强制锁定直接返回；强制锁定先等待任务结束
         if isWorking {
             if !force { return }
@@ -330,17 +345,16 @@ final class AppVaultViewModel {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
             if isWorking {
-                appendLog(.warning, "后台任务超时仍未结束，继续强制锁定（可能中断写入）")
+                // 超时仍继续锁定（安全优先），但跳过锁定后压缩，避免读到写入中的不一致状态。
+                needsCompactOnLock = false
+                appendLog(.warning, "后台任务超时仍未结束，继续强制锁定（已跳过压缩以降低写入中断风险）")
             }
         }
 
-        isLockingInProgress = true
-        isWorking = true
+        // 锁定过程本身也占用工作计数，保证卸载期间 UI 操作被禁用。
+        beginWork()
+        defer { endWork() }
         errorMessage = nil
-        defer {
-            isLockingInProgress = false
-            isWorking = false
-        }
 
         // 强制锁定/退出软件/休眠场景：先优雅关闭所有受管应用，超时后强杀残留进程确保容器可卸载
         if force {
@@ -422,14 +436,23 @@ final class AppVaultViewModel {
     func launchApp(_ app: VaultAppRecord) {
         guard isUnlocked, let mountPoint = currentMountPoint else { return }
         do {
-            let appURL = mountPoint.appendingPathComponent(app.vaultAppRelativePath)
+            // FIX-10：manifest 可被受管应用改写，启动前同样校验卷内路径边界。
+            let appURL = try ingestService.containedVaultURL(
+                relativePath: app.vaultAppRelativePath,
+                mountPoint: mountPoint,
+                isDirectory: true
+            )
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
 
             if app.mode == .clone {
                 config.createsNewApplicationInstance = true
                 if let homeRel = app.cloneHomeRelativePath {
-                    let cloneHomeURL = mountPoint.appendingPathComponent(homeRel, isDirectory: true)
+                    let cloneHomeURL = try ingestService.containedVaultURL(
+                        relativePath: homeRel,
+                        mountPoint: mountPoint,
+                        isDirectory: true
+                    )
                     try FileManager.default.createDirectory(at: cloneHomeURL, withIntermediateDirectories: true)
 
                     let lowerBid = app.bundleId.lowercased()
@@ -568,8 +591,15 @@ final class AppVaultViewModel {
         guard hostConfig?.autoLockOnQuit == true, runningPIDs.isEmpty else { return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard let self, self.isUnlocked, self.runningPIDs.isEmpty else { return }
-            await self.lockVault(reason: "目标应用已全部退出，自动重锁")
+            guard let self else { return }
+            // FIX-14：后台任务占用时非强制锁定会直接返回，改为有限重试，避免自动重锁静默失效。
+            for _ in 0..<5 {
+                guard self.isUnlocked, self.runningPIDs.isEmpty else { return }
+                await self.lockVault(reason: "目标应用已全部退出，自动重锁")
+                if !self.isUnlocked { return }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+            self.appendLog(.warning, "自动重锁未能完成（后台任务持续占用），请手动锁定")
         }
     }
 
@@ -601,9 +631,9 @@ final class AppVaultViewModel {
 
     func confirmIngestCurrentApp() async {
         guard isUnlocked, let mountPoint = currentMountPoint, let inspection = currentInspection else { return }
-        isWorking = true
+        beginWork()
         errorMessage = nil
-        defer { isWorking = false }
+        defer { endWork() }
 
         let chosen = ingestCandidates
         let mode = ingestMode
@@ -647,9 +677,9 @@ final class AppVaultViewModel {
 
     func restoreAppToSystem(_ record: VaultAppRecord) async {
         guard isUnlocked, let mountPoint = currentMountPoint else { return }
-        isWorking = true
+        beginWork()
         errorMessage = nil
-        defer { isWorking = false }
+        defer { endWork() }
 
         do {
             try await Task.detached(priority: .userInitiated) { [ingestService, symlinkBridge] in
@@ -669,9 +699,9 @@ final class AppVaultViewModel {
 
     func deleteCloneFromVault(_ record: VaultAppRecord) async {
         guard isUnlocked, let mountPoint = currentMountPoint else { return }
-        isWorking = true
+        beginWork()
         errorMessage = nil
-        defer { isWorking = false }
+        defer { endWork() }
 
         do {
             try await Task.detached(priority: .userInitiated) { [ingestService] in
@@ -769,9 +799,9 @@ final class AppVaultViewModel {
             errorMessage = "请先锁定容器后再执行空间压缩（hdiutil compact）。"
             return
         }
-        isWorking = true
+        beginWork()
         errorMessage = nil
-        defer { isWorking = false }
+        defer { endWork() }
         let before = engine.containerAllocatedBytes(at: URL(fileURLWithPath: cfg.containerPath))
         do {
             try await Task.detached(priority: .utility) { [engine] in
@@ -792,9 +822,9 @@ final class AppVaultViewModel {
             errorMessage = "请先锁定容器后再修改主密码。"
             return
         }
-        isWorking = true
+        beginWork()
         errorMessage = nil
-        defer { isWorking = false }
+        defer { endWork() }
         do {
             try await Task.detached(priority: .userInitiated) { [engine] in
                 try engine.changePassphrase(

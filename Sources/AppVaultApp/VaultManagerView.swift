@@ -171,6 +171,7 @@ struct VaultManagerView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(ShadcnTokens.redFg)
                             .lineLimit(1)
+                            .help(err)
                             .padding(.leading, 8)
                     }
                     Spacer()

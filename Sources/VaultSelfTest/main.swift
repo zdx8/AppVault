@@ -183,6 +183,32 @@ allPassed = runCase("3b. 恶意显示名路径穿越拒绝 + 提权白名单") {
     }
     try assertTrue(adminRejected, "~/Documents/evil.app 不得通过提权白名单")
 
+    // 还原场景：~/Applications 下尚不存在的目标 .app 应允许写回，但删除校验仍应拒绝
+    let fakeUserApps = fakeHome.appendingPathComponent("Applications", isDirectory: true)
+    try FileManager.default.createDirectory(at: fakeUserApps, withIntermediateDirectories: true)
+    let restoreTarget = fakeUserApps.appendingPathComponent("RestoredDemo.app", isDirectory: true)
+    let validatedRestore = try service.validatePathForElevatedAppOperation(restoreTarget, requireExistingBundle: false)
+    try assertTrue(validatedRestore.hasSuffix("/RestoredDemo.app"), "还原目标路径应通过白名单校验")
+
+    var missingDeleteRejected = false
+    do {
+        _ = try service.validatePathForElevatedAppOperation(restoreTarget, requireExistingBundle: true)
+    } catch {
+        missingDeleteRejected = true
+    }
+    try assertTrue(missingDeleteRejected, "删除校验应拒绝尚不存在的目标 .app")
+
+    // 若目标路径已存在但不是真实 .app（无 Contents/Info.plist），还原覆盖也必须拒绝
+    let fakeNonBundle = fakeUserApps.appendingPathComponent("NotReal.app", isDirectory: true)
+    try FileManager.default.createDirectory(at: fakeNonBundle, withIntermediateDirectories: true)
+    var fakeOverwriteRejected = false
+    do {
+        _ = try service.validatePathForElevatedAppOperation(fakeNonBundle, requireExistingBundle: false)
+    } catch {
+        fakeOverwriteRejected = true
+    }
+    try assertTrue(fakeOverwriteRejected, "已存在但缺少 Info.plist 的伪 .app 目录不得通过覆盖校验")
+
     try assertTrue(
         PathSafety.isAppVaultMountOrphanDestination("/tmp/example/Library/Caches/.av_abcdef012345/apps"),
         "应识别标准 .av_ 挂载断链"
@@ -191,6 +217,90 @@ allPassed = runCase("3b. 恶意显示名路径穿越拒绝 + 提权白名单") {
         !PathSafety.isAppVaultMountOrphanDestination("/tmp/example/Library/Caches/.av_backup/old"),
         "非 12 位 hex 的 .av_ 路径不得匹配"
     )
+} && allPassed
+
+allPassed = runCase("3c. 卷内相对路径 containment 与还原身份绑定") {
+    let tempRoot = try makeTempRoot()
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+    let fakeHome = tempRoot.appendingPathComponent("home", isDirectory: true)
+    let mount = tempRoot.appendingPathComponent("mount", isDirectory: true)
+    try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+    let service = AppIngestService(homeDirectory: fakeHome)
+
+    // 1. 绝对路径与父目录穿越必须被拒绝
+    for bad in ["../../Applications/Evil.app", "/Applications/Evil.app", "apps/../../evil.app"] {
+        var rejected = false
+        do {
+            _ = try service.containedVaultURL(relativePath: bad, mountPoint: mount, isDirectory: true)
+        } catch {
+            rejected = true
+        }
+        try assertTrue(rejected, "卷内相对路径 \(bad) 应被拒绝")
+    }
+    // 2. 合法相对路径通过且严格落在挂载点内
+    let okURL = try service.containedVaultURL(relativePath: "apps/Demo.app", mountPoint: mount, isDirectory: true)
+    try assertTrue(PathSafety.isStrictlyContained(okURL, within: mount), "合法相对路径应位于挂载点内")
+
+    // 3. 构造卷内应用与宿主目标
+    let vaultApp = mount.appendingPathComponent("apps/Demo.app", isDirectory: true)
+    try FileManager.default.createDirectory(at: vaultApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    let plistData = try PropertyListSerialization.data(
+        fromPropertyList: ["CFBundleIdentifier": "com.demo.app"],
+        format: .xml,
+        options: 0
+    )
+    try plistData.write(to: vaultApp.appendingPathComponent("Contents/Info.plist"))
+    try FileManager.default.createDirectory(
+        at: fakeHome.appendingPathComponent("Applications", isDirectory: true),
+        withIntermediateDirectories: true
+    )
+    let bridge = SymlinkBridge(homeDirectory: fakeHome)
+    let goodRecord = VaultAppRecord(
+        displayName: "Demo",
+        bundleId: "com.demo.app",
+        version: "1.0",
+        originalAppPath: fakeHome.appendingPathComponent("Applications/Demo.app").path,
+        vaultAppRelativePath: "apps/Demo.app"
+    )
+
+    // 3a. 记录 bundleId 被篡改时应拒绝还原，且不得删除卷内应用
+    var tampered = goodRecord
+    tampered.bundleId = "com.evil.app"
+    var mismatchRejected = false
+    do {
+        try service.restoreApp(record: tampered, mountPoint: mount, symlinkBridge: bridge)
+    } catch {
+        mismatchRejected = true
+    }
+    try assertTrue(mismatchRejected, "卷内应用 bundleId 与记录不一致时应拒绝还原")
+    try assertTrue(
+        FileManager.default.fileExists(atPath: vaultApp.path),
+        "身份校验失败后不得删除卷内应用"
+    )
+
+    // 3b. 合法记录应成功还原
+    try service.restoreApp(record: goodRecord, mountPoint: mount, symlinkBridge: bridge)
+    let restored = fakeHome.appendingPathComponent("Applications/Demo.app")
+    try assertTrue(
+        FileManager.default.fileExists(atPath: restored.appendingPathComponent("Contents/Info.plist").path),
+        "合法记录应成功还原到 ~/Applications"
+    )
+
+    // 4. 目标本身是（悬空）符号链接时必须拒绝提权操作
+    let linkTarget = fakeHome.appendingPathComponent("Applications/Link.app")
+    try FileManager.default.createSymbolicLink(
+        at: linkTarget,
+        withDestinationURL: tempRoot.appendingPathComponent("Nowhere.app")
+    )
+    var symlinkRejected = false
+    do {
+        _ = try service.validatePathForElevatedAppOperation(linkTarget, requireExistingBundle: false)
+    } catch {
+        symlinkRejected = true
+    }
+    try assertTrue(symlinkRejected, "目标为悬空符号链接时应拒绝提权操作")
 } && allPassed
 
 if CommandLine.arguments.contains("--skip-disk-e2e") {

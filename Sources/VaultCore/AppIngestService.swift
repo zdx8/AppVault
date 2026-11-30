@@ -61,6 +61,8 @@ public enum AppIngestError: LocalizedError {
     case unsafeAppIdentity(String)
     case pathOutsideAllowedRoot(String)
     case adminPathNotWhitelisted(String)
+    case bundleIdentityMismatch(String)
+    case restoreTargetOccupied(String)
 
     public var errorDescription: String? {
         switch self {
@@ -80,6 +82,10 @@ public enum AppIngestError: LocalizedError {
             return "路径安全校验失败：\(detail)"
         case .adminPathNotWhitelisted(let path):
             return "提权操作仅允许 /Applications 或 ~/Applications 下的真实 .app：\(path)"
+        case .bundleIdentityMismatch(let detail):
+            return "应用身份校验失败，已拒绝还原：\(detail)"
+        case .restoreTargetOccupied(let detail):
+            return "还原目标已被其他应用占用，已拒绝覆盖：\(detail)"
         }
     }
 }
@@ -235,6 +241,63 @@ public final class AppIngestService {
         }
     }
 
+    /// 由卷内 manifest 提供的相对路径解析为绝对 URL，并强制 containment 校验。
+    /// manifest 位于解锁后的加密卷内、可被受管应用改写，因此其中的相对路径一律视为不可信输入：
+    /// 拒绝绝对路径、NUL 与父目录穿越，解析软链后必须严格位于 mountPoint 内。
+    public func containedVaultURL(
+        relativePath: String,
+        mountPoint: URL,
+        isDirectory: Bool = false
+    ) throws -> URL {
+        guard !relativePath.isEmpty,
+              !relativePath.hasPrefix("/"),
+              !relativePath.contains("\0") else {
+            throw AppIngestError.pathOutsideAllowedRoot("卷内相对路径非法：\(relativePath)")
+        }
+        let standardized = mountPoint.appendingPathComponent(relativePath, isDirectory: isDirectory).standardizedFileURL
+        guard !standardized.pathComponents.contains("..") else {
+            throw AppIngestError.pathOutsideAllowedRoot("卷内相对路径包含父目录穿越：\(relativePath)")
+        }
+        let resolved = standardized.resolvingSymlinksInPath()
+        guard PathSafety.isStrictlyContained(resolved, within: mountPoint) else {
+            throw AppIngestError.pathOutsideAllowedRoot("卷内路径 \(relativePath) 越出挂载点")
+        }
+        return resolved
+    }
+
+    /// 读取 .app 的 CFBundleIdentifier（直接解析 Info.plist，避免 Bundle 缓存与签名依赖）。
+    public func bundleIdentifier(atAppURL appURL: URL) -> String? {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return nil
+        }
+        return plist["CFBundleIdentifier"] as? String
+    }
+
+    /// 还原前的身份绑定校验（FIX-11）：
+    /// 1) 卷内源包 bundleId 必须与记录一致——manifest 可被受管应用改写，不能只信 originalAppPath；
+    /// 2) 目标位置若已存在其他应用，拒绝覆盖；
+    /// 3) 目标路径必须通过提权白名单预校验。
+    private func assertRestoreIdentity(record: VaultAppRecord, vaultAppURL: URL, originalURL: URL) throws {
+        guard let srcBundleId = bundleIdentifier(atAppURL: vaultAppURL) else {
+            throw AppIngestError.bundleIdentityMismatch("卷内应用缺少可解析的 CFBundleIdentifier")
+        }
+        guard srcBundleId == record.bundleId else {
+            throw AppIngestError.bundleIdentityMismatch("卷内应用 \(srcBundleId) 与记录 \(record.bundleId) 不一致")
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: originalURL.path) {
+            guard let dstBundleId = bundleIdentifier(atAppURL: originalURL) else {
+                throw AppIngestError.restoreTargetOccupied("\(originalURL.path) 已存在但不是可识别的应用包")
+            }
+            guard dstBundleId == record.bundleId else {
+                throw AppIngestError.restoreTargetOccupied("\(originalURL.path) 已被 \(dstBundleId) 占用")
+            }
+        }
+        _ = try validateAppBundlePathForAdminOp(originalURL, requireExistingBundle: false)
+    }
+
     /// 将目标 .app 及选中的关联数据迁入已挂载的加密卷，并注销原路径的 LaunchServices 缓存。
     public func ingestApp(
         inspection: AppInspectionResult,
@@ -346,12 +409,22 @@ public final class AppIngestService {
         }
 
         let fm = FileManager.default
+        // FIX-10：来源与目标先全部通过校验，再撤软链，避免校验失败后留下半恢复状态。
+        let vaultAppURL = try containedVaultURL(
+            relativePath: record.vaultAppRelativePath,
+            mountPoint: mountPoint,
+            isDirectory: true
+        )
+        let originalURL = URL(fileURLWithPath: record.originalAppPath)
+        let hasVaultApp = fm.fileExists(atPath: vaultAppURL.path)
+        if hasVaultApp {
+            try assertRestoreIdentity(record: record, vaultAppURL: vaultAppURL, originalURL: originalURL)
+        }
+
         symlinkBridge.deactivateMappings(record.dataMappings, mountPoint: mountPoint)
 
         // 1. 恢复 .app（若写回 /Applications 需管理员权限，自动触发原生提权弹窗）
-        let vaultAppURL = mountPoint.appendingPathComponent(record.vaultAppRelativePath)
-        let originalURL = URL(fileURLWithPath: record.originalAppPath)
-        if fm.fileExists(atPath: vaultAppURL.path) {
+        if hasVaultApp {
             try copyAppWithAdminFallback(from: vaultAppURL, to: originalURL)
             try fm.removeItem(at: vaultAppURL)
             registerInLaunchServices(path: originalURL.path)
@@ -442,44 +515,72 @@ public final class AppIngestService {
     /// 删除容器内的分身副本及隔离 HOME 目录（绝不影响原位应用）。
     public func deleteClone(record: VaultAppRecord, mountPoint: URL) throws {
         let fm = FileManager.default
-        let appURL = mountPoint.appendingPathComponent(record.vaultAppRelativePath)
+        // FIX-10：manifest 中的相对路径不可信，删除前同样做 containment 校验。
+        let appURL = try containedVaultURL(
+            relativePath: record.vaultAppRelativePath,
+            mountPoint: mountPoint,
+            isDirectory: true
+        )
         let cloneFolder = appURL.deletingLastPathComponent()
-        if fm.fileExists(atPath: cloneFolder.path) && cloneFolder.lastPathComponent != "apps" {
+        let folderIsSafe = PathSafety.isStrictlyContained(cloneFolder, within: mountPoint)
+            && cloneFolder.path != mountPoint.standardizedFileURL.path
+            && cloneFolder.lastPathComponent != "apps"
+        if folderIsSafe && fm.fileExists(atPath: cloneFolder.path) {
             try fm.removeItem(at: cloneFolder)
         } else if fm.fileExists(atPath: appURL.path) {
             try fm.removeItem(at: appURL)
         }
         if let homeRel = record.cloneHomeRelativePath {
-            let homeURL = mountPoint.appendingPathComponent(homeRel)
+            let homeURL = try containedVaultURL(relativePath: homeRel, mountPoint: mountPoint, isDirectory: true)
             if fm.fileExists(atPath: homeURL.path) {
                 try fm.removeItem(at: homeURL)
             }
         }
     }
 
-    /// 提权白名单：仅 /Applications 与 ~/Applications，解析软链后仍须在白名单内，且为真实 .app bundle。
-    private func validateAppBundlePathForAdminOp(_ url: URL) throws -> String {
+    /// 提权白名单：仅 /Applications 与 ~/Applications，解析软链后仍须在白名单内。
+    /// - Parameter requireExistingBundle: 删除原应用时为 true（目标必须已存在且含 Contents/Info.plist）；
+    ///   还原写回时为 false（目标通常已被移走尚不存在；若已存在则仍须为真实 .app 才允许覆盖）。
+    private func validateAppBundlePathForAdminOp(_ url: URL, requireExistingBundle: Bool = true) throws -> String {
+        let fm = FileManager.default
+        let standardized = url.standardizedFileURL
+        // 若目标路径本身是符号链接（包括悬空软链），直接拒绝，防止软链指向白名单外目录
+        if let attrs = try? fm.attributesOfItem(atPath: standardized.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            throw AppIngestError.adminPathNotWhitelisted(standardized.path)
+        }
+
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL
         let path = resolved.path
-        guard !path.contains("\0"), path.hasSuffix(".app"), path != "/", path != "/Applications" else {
-            throw AppIngestError.adminPathNotWhitelisted(path)
-        }
         let applications = URL(fileURLWithPath: "/Applications", isDirectory: true)
         let userApplications = homeDirectory.appendingPathComponent("Applications", isDirectory: true)
+        let userAppsPath = userApplications.resolvingSymlinksInPath().standardizedFileURL.path
+
+        guard !path.contains("\0"),
+              path.hasSuffix(".app"),
+              path != "/",
+              path != "/Applications",
+              path != userAppsPath else {
+            throw AppIngestError.adminPathNotWhitelisted(path)
+        }
+
         let allowed = PathSafety.isStrictlyContained(resolved, within: applications)
             || PathSafety.isStrictlyContained(resolved, within: userApplications)
         guard allowed else {
             throw AppIngestError.adminPathNotWhitelisted(path)
         }
+
         let infoPlist = resolved.appendingPathComponent("Contents/Info.plist")
-        guard FileManager.default.fileExists(atPath: infoPlist.path) else {
-            throw AppIngestError.adminPathNotWhitelisted(path)
+        if requireExistingBundle || fm.fileExists(atPath: path) {
+            guard fm.fileExists(atPath: infoPlist.path) else {
+                throw AppIngestError.adminPathNotWhitelisted(path)
+            }
         }
         return path
     }
 
     private func removeItemWithAdminFallback(at url: URL) throws {
-        let safePath = try validateAppBundlePathForAdminOp(url)
+        let safePath = try validateAppBundlePathForAdminOp(url, requireExistingBundle: true)
         let fm = FileManager.default
         do {
             try fm.removeItem(atPath: safePath)
@@ -502,9 +603,12 @@ public final class AppIngestService {
     }
 
     private func copyAppWithAdminFallback(from srcURL: URL, to dstURL: URL) throws {
-        let safeDst = try validateAppBundlePathForAdminOp(dstURL)
+        let safeDst = try validateAppBundlePathForAdminOp(dstURL, requireExistingBundle: false)
         let safeSrc = srcURL.standardizedFileURL.path
-        guard !safeSrc.contains("\0"), safeSrc.hasSuffix(".app") else {
+        let srcInfoPlist = srcURL.standardizedFileURL.appendingPathComponent("Contents/Info.plist").path
+        guard !safeSrc.contains("\0"),
+              safeSrc.hasSuffix(".app"),
+              FileManager.default.fileExists(atPath: srcInfoPlist) else {
             throw AppIngestError.moveFailed("安全校验拒绝还原非 .app 源路径：\(safeSrc)")
         }
         let fm = FileManager.default
@@ -537,14 +641,19 @@ public final class AppIngestService {
     }
 
     /// 供自检调用的提权路径白名单入口。
-    public func validatePathForElevatedAppOperation(_ url: URL) throws -> String {
-        try validateAppBundlePathForAdminOp(url)
+    public func validatePathForElevatedAppOperation(_ url: URL, requireExistingBundle: Bool = true) throws -> String {
+        try validateAppBundlePathForAdminOp(url, requireExistingBundle: requireExistingBundle)
     }
 
     /// 锁定时从 LaunchServices 注销卷内挂载路径的 .app，避免锁定后浏览器 URL Scheme（如 tg://）或「打开方式」仍残留卷内应用记录。
     public func unregisterVaultAppsFromLaunchServices(_ apps: [VaultAppRecord], mountPoint: URL) {
         for app in apps {
-            let vaultAppURL = mountPoint.appendingPathComponent(app.vaultAppRelativePath)
+            // FIX-10：无法通过 containment 校验的记录直接跳过，绝不以卷外路径调用 lsregister。
+            guard let vaultAppURL = try? containedVaultURL(
+                relativePath: app.vaultAppRelativePath,
+                mountPoint: mountPoint,
+                isDirectory: true
+            ) else { continue }
             unregisterFromLaunchServices(path: vaultAppURL.path)
         }
     }
